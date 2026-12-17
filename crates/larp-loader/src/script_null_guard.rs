@@ -5,10 +5,14 @@
 //! #289, #463, #763, #1406, #1640, #1969; larpcity/larp #2898 and others): access violation reading 0x2c at
 //! title+0x3de5030. That is the script interpreter's 32-bit load: it takes an address off the script's stack,
 //! reads it and puts the value back, and the address there is a null structure's field. What leaves the
-//! pointer empty is not known. A load is recognised by its shape (a plain `mov`/`movzx`/`movsx` from memory
-//! directly before the interpreter's jump), inside the interpreter only, and only for an address in the first
-//! 64 KB, which is never mapped: where the title would otherwise certainly end. The value read is 0, the
-//! script goes on, and the log names the script and where in it, for finding the cause.
+//! pointer empty is not known. #3638 has the same one opcode further (title+0x3de6d94, a read of 0x10).
+//!
+//! So this takes every load of the interpreter that a script asks for: a plain `mov`/`movzx`/`movsx` from memory
+//! whose value goes straight onto the script's stack ([`STORES`], or the push directly behind it). Loads of the
+//! interpreter's own state (the script's position, its frame, its statics) are not among them. And only for an
+//! address in the first 64 KB, which is never mapped: where the title would otherwise certainly end. The value
+//! read is 0, the script goes on, and the log names the script and where in it, for finding the cause. A script
+//! that goes on with a 0 can still end up somewhere its authors never saw.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
@@ -21,6 +25,11 @@ const INTERPRETER: std::ops::Range<usize> = 0x3de2000..0x3de9700;
 /// The load of the reports, and its bytes: `mov edx,[rdx]`, `jmp`.
 const LOAD_RVA: usize = 0x3de5030;
 const LOAD_CODE: [u8; 7] = [0x8b, 0x12, 0xe9, 0xab, 0x2d, 0, 0];
+/// Where the interpreter goes to put a value it has loaded (in eax, ecx or edx) onto the script's stack.
+const STORES: [usize; 11] = [
+    0x3de5405, 0x3de6583, 0x3de6dcc, 0x3de6fe0, 0x3de7de2, 0x3de832b, 0x3de8d3a, 0x3de9477, 0x3de950c, 0x3de9519,
+    0x3de953e,
+];
 /// Addresses under this are never mapped.
 const NULL_PAGES: usize = 0x1_0000;
 /// How many reads are said in the log.
@@ -46,9 +55,10 @@ fn read<const N: usize>(address: usize) -> Option<[u8; N]> {
     (ok != 0 && copied == N).then_some(bytes)
 }
 
-/// The register a load from memory fills and the load's length, if `code` starts with one that the
-/// interpreter's jump follows, directly or after the push of the value (`mov [rax-8],rcx` and its kin).
-fn load(code: &[u8]) -> Option<(u8, usize)> {
+/// The register a load from memory fills and the load's length, if `code` (at `rva` in the title) starts with one
+/// whose value goes onto the script's stack: the interpreter's jump to one of [`STORES`] follows, or the push
+/// itself (`mov [rax-8],rcx` and its kin) and then a jump.
+fn load(rva: usize, code: &[u8]) -> Option<(u8, usize)> {
     let mut at = 0;
     let rex = match *code.first()? {
         b @ 0x40..=0x4f => {
@@ -81,25 +91,25 @@ fn load(code: &[u8]) -> Option<(u8, usize)> {
         _ => 0,
     };
     let rest = code.get(at..)?;
+    let register = (modrm >> 3 & 7) | (rex & 4) << 1;
     let pushed = rest.len() > 4 && rest[0] & 0xf8 == 0x48 && rest[1] == 0x89 && rest[3] == 0xf8 && rest[4] == 0xe9;
-    (rest.first() == Some(&0xe9) || pushed).then_some(((modrm >> 3 & 7) | (rex & 4) << 1, at))
+    let stored = || match rest {
+        [0xe9, a, b, c, d, ..] => {
+            let to = (rva + at + 5).checked_add_signed(i32::from_le_bytes([*a, *b, *c, *d]) as isize);
+            to.is_some_and(|to| STORES.contains(&to))
+        }
+        _ => false,
+    };
+    (register <= 2 && (pushed || stored())).then_some((register, at))
 }
 
+/// Zeroes the register a load fills ([`load`]: eax, ecx or edx).
 fn set(ctx: &mut CONTEXT, register: u8) {
-    let to = match register {
-        0 => &mut ctx.Rax,
-        1 => &mut ctx.Rcx,
-        2 => &mut ctx.Rdx,
-        3 => &mut ctx.Rbx,
-        6 => &mut ctx.Rsi,
-        7 => &mut ctx.Rdi,
-        8 => &mut ctx.R8,
-        9 => &mut ctx.R9,
-        10 => &mut ctx.R10,
-        11 => &mut ctx.R11,
-        _ => return,
-    };
-    *to = 0;
+    match register {
+        0 => ctx.Rax = 0,
+        1 => ctx.Rcx = 0,
+        _ => ctx.Rdx = 0,
+    }
 }
 
 /// The script's id and the offset in its code, as the interpreter's frame has them.
@@ -128,21 +138,17 @@ fn recover_for(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool
     {
         return false;
     }
-    let Some((register, len)) = read::<24>(ctx.Rip as usize).and_then(|code| load(&code)) else {
+    let Some((register, len)) = read::<24>(ctx.Rip as usize).and_then(|code| load(rva, &code)) else {
         return false;
     };
-    if matches!(register, 4 | 5 | 12..) {
-        return false; // the interpreter's own state, never a loaded value
-    }
     let n = TAKEN.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= SAID_MOST || n.is_power_of_two() {
-        let (id, at) = script(ctx).unwrap_or_default();
+        let of = script(ctx).map_or("unknown".to_owned(), |(id, at)| format!("{id:#010x} at {at:#x}"));
         tracing::warn!(
             count = n,
             address = format_args!("{:#x}", fault.ExceptionInformation[1]),
             handler = format_args!("title+{rva:#x}"),
-            script = format_args!("{id:#010x}"),
-            at = format_args!("{at:#x}"),
+            script = of,
             "script read through an empty pointer: given 0, where the title would have ended"
         );
     }
@@ -155,24 +161,48 @@ fn recover_for(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool
 mod tests {
     use super::*;
 
+    /// `code` at `rva`, and behind it the interpreter's jump to `to`.
+    fn jumping(rva: usize, code: &[u8], to: usize) -> Vec<u8> {
+        let rel = to as i64 - (rva + code.len() + 5) as i64;
+        [code, &[0xe9], &(rel as i32).to_le_bytes()].concat()
+    }
+
     #[test]
-    fn the_interpreters_loads_are_recognised_and_nothing_else() {
-        // As disassembled from the image: register filled, length.
-        let jump = [0xe9, 0xab, 0x2d, 0, 0];
-        let of = |code: &[u8]| load(&[code, &jump].concat());
-        assert_eq!(of(&[0x8b, 0x12]), Some((2, 2))); // mov edx,[rdx]
-        assert_eq!(of(&[0x0f, 0xb6, 0x12]), Some((2, 3))); // movzx edx,byte [rdx]
-        assert_eq!(of(&[0x0f, 0xbf, 0x4c, 0x11, 0x08]), Some((1, 5))); // movsx ecx,word [rcx+rdx+8]
-        assert_eq!(of(&[0x8b, 0x4c, 0x11, 0x18]), Some((1, 4))); // mov ecx,[rcx+rdx+18h]
-        assert_eq!(of(&[0x48, 0x8b, 0x4c, 0x11, 0x08]), Some((1, 5))); // mov rcx,[rcx+rdx+8]
+    fn the_loads_a_script_asks_for_are_recognised_and_nothing_else() {
+        // As disassembled from the image: where, its bytes, where it goes on; register filled, length.
+        for (rva, code, to, want) in [
+            (LOAD_RVA, &[0x8b, 0x12][..], 0x3de7de2, (2, 2)),             // mov edx,[rdx]
+            (0x3de45d8, &[0x0f, 0xb6, 0x12], 0x3de7de2, (2, 3)),          // movzx edx,byte [rdx]
+            (0x3de45c6, &[0x0f, 0xbf, 0x4c, 0x11, 0x08], 0x3de9519, (1, 5)), // movsx ecx,word [rcx+rdx+8]
+            (0x3de6d94, &[0x8b, 0x4c, 0x11, 0x08], 0x3de9519, (1, 4)),    // mov ecx,[rcx+rdx+8] (#3638)
+            (0x3de5770, &[0x48, 0x8b, 0x4c, 0x11, 0x08], 0x3de950c, (1, 5)), // mov rcx,[rcx+rdx+8]
+            (0x3de685d, &[0x8b, 0x04, 0x01], 0x3de6fe0, (0, 3)),          // mov eax,[rcx+rax]
+        ] {
+            assert_eq!(load(rva, &jumping(rva, code, to)), Some(want), "{rva:#x}");
+        }
+        assert_eq!(jumping(LOAD_RVA, &[0x8b, 0x12], 0x3de7de2), LOAD_CODE);
         // mov rcx,[rcx+rdx]; mov [rax-8],rcx; jmp
-        assert_eq!(of(&[0x48, 0x8b, 0x0c, 0x11, 0x48, 0x89, 0x48, 0xf8]), Some((1, 4)));
-        // A load something else follows, a store, a register move, an address in the image.
-        assert_eq!(load(&[0x48, 0x8b, 0x02, 0x0f, 0xb7, 0x78, 0x70, 0x48]), None);
-        assert_eq!(of(&[0x89, 0x12]), None);
-        assert_eq!(of(&[0x8b, 0xd2]), None);
-        assert_eq!(of(&[0x8b, 0x15, 1, 2, 3, 4]), None);
-        assert_eq!(load(&[0x8b]), None);
+        let pushed = [0x48, 0x8b, 0x0c, 0x11, 0x48, 0x89, 0x48, 0xf8];
+        assert_eq!(load(0x3de460a, &jumping(0x3de460a, &pushed, 0x3de72e7)), Some((1, 4)));
+
+        // The interpreter's own state: the script's position (mov rsi,[rax]), its statics, its frame.
+        for (rva, code, to) in [
+            (0x3de5a2a, &[0x48, 0x8b, 0x30][..], 0x3de9625),
+            (0x3de5dad, &[0x48, 0x8b, 0x30], 0x3de5e47),
+            (0x3de271c, &[0x48, 0x8b, 0x80, 0x58, 0x01, 0, 0], 0x3de8c05),
+            (0x3de461b, &[0x48, 0x8b, 0x40, 0x10], 0x3de697f),
+        ] {
+            assert_eq!(load(rva, &jumping(rva, code, to)), None, "{rva:#x}");
+        }
+        // Not the position either if it went where values go; nor a jump elsewhere.
+        assert_eq!(load(0x3de5a2a, &jumping(0x3de5a2a, &[0x48, 0x8b, 0x30], 0x3de7de2)), None);
+        assert_eq!(load(LOAD_RVA, &jumping(LOAD_RVA, &[0x8b, 0x12], 0x3de7de3)), None);
+        // A load something else follows, a store, a register move, an address in the image, a piece.
+        assert_eq!(load(LOAD_RVA, &[0x48, 0x8b, 0x02, 0x0f, 0xb7, 0x78, 0x70, 0x48]), None);
+        for code in [&[0x89, 0x12][..], &[0x8b, 0xd2], &[0x8b, 0x15, 1, 2, 3, 4]] {
+            assert_eq!(load(LOAD_RVA, &jumping(LOAD_RVA, code, 0x3de7de2)), None);
+        }
+        assert_eq!(load(LOAD_RVA, &[0x8b]), None);
     }
 
     #[test]
@@ -201,6 +231,11 @@ mod tests {
         fault.ExceptionInformation[1] = NULL_PAGES; // an address that could be mapped
         assert!(refused(&fault, &ctx));
         fault.ExceptionInformation[1] = 0x2c;
+        fault.ExceptionFlags = 1; // one that can't be continued
+        assert!(refused(&fault, &ctx));
+        fault.ExceptionFlags = 0;
+        fault.ExceptionAddress = (ctx.Rip + 1) as *mut _; // not the context's own fault
+        assert!(refused(&fault, &ctx));
         ctx.Rip += 2; // not at the load
         fault.ExceptionAddress = ctx.Rip as *mut _;
         assert!(refused(&fault, &ctx));
