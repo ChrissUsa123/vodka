@@ -289,7 +289,9 @@ pub fn run(
             tracing::warn!("parachute mission guard unavailable for this title image");
         }
     }
-    if std::env::var_os("LARP_SCRIPT_NULL_GUARD").is_some_and(|value| value == "1") {
+    // This build enables the guard by default: it targets the Chapter 1 "Feng Shui"
+    // crash at +0x3de5030 that ends the title here. Set LARP_SCRIPT_NULL_GUARD=0 to opt out.
+    if std::env::var_os("LARP_SCRIPT_NULL_GUARD").as_deref() != Some(std::ffi::OsStr::new("0")) {
         if larp_loader::enable_script_null_guard(&hash, image.base()) {
             tracing::info!("script empty-pointer guard enabled");
         } else {
