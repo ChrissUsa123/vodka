@@ -1,0 +1,41 @@
+name: build-patched-vodka
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain from rust-toolchain.toml
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - name: Locate DXC
+        shell: pwsh
+        run: |
+          $kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          $dxc = Get-ChildItem -LiteralPath $kits -Recurse -Filter dxc.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\dxc\.exe$' } | Select-Object -First 1
+          if (-not $dxc) { throw 'dxc.exe not found in Windows Kits' }
+          "DXC=$($dxc.FullName)" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
+          & $dxc.FullName -help | Select-Object -First 2
+      - name: Build vodka
+        shell: pwsh
+        env:
+          VODKA_BUILD_ID: 6a4f304a73eb-20261217233000
+        run: cargo build --release -p larp --bin vodka -j 4
+      - name: Stage
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item target\release\vodka.exe out\
+          if (Test-Path target\shader-replace) { Copy-Item -Recurse target\shader-replace out\shader-replace }
+          Get-FileHash out\vodka.exe -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-nullguard
+          path: out/**
+          if-no-files-found: error
